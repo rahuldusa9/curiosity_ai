@@ -1,0 +1,243 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-cream: #FAF8F3;
+  --bg-ivory: #FFFDF9;
+  --ink-charcoal: #292735;
+  --ink-secondary: #686575;
+  --ink-muted: #777481;
+  --border-hairline: rgba(41, 39, 53, 0.1);
+  --pastel-lavender: #E9E1F8;
+  --pastel-butter: #F7E9B5;
+  --pastel-peach: #F4D9CD;
+  --pastel-mint: #D9EDE2;
+  --pastel-powder: #DCE8F5;
+  --accent-purple: #8875B9;
+  --accent-coral: #D98F7C;
+  --accent-green: #6C9B83;
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    overflow-x: hidden;
+    background-color: var(--bg-cream);
+    color: var(--ink-charcoal);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: #E9E1F8;
+    color: #292735;
+  }
+
+  :focus-visible {
+    outline: 2px solid #8875B9;
+    outline-offset: 2px;
+  }
+}
+
+/* Soft translucent pastel scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(136, 117, 185, 0.36) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(136, 117, 185, 0.32);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 0.2s ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(136, 117, 185, 0.56);
+}
+
+/* Reserve balanced gutters on both edges at ALL viewport sizes so cards sit in the exact middle */
+.scroll-centered {
+  scrollbar-gutter: stable both-edges;
+  overflow-x: hidden;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.katex-display-wrap .katex-display {
+  margin: 0.25rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+@keyframes curioPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.92);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes curioFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes curioCheer {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  30% {
+    transform: translateY(-6px) rotate(-3deg);
+  }
+  65% {
+    transform: translateY(-3px) rotate(3deg);
+  }
+}
+
+.animate-curio-pop {
+  animation: curioPopIn 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-curio-float {
+  animation: curioFloat 3.2s ease-in-out infinite;
+}
+
+.animate-curio-cheer {
+  animation: curioCheer 0.75s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+@keyframes doodleTwinkle {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1) rotate(8deg);
+  }
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-6px) rotate(2deg);
+  }
+}
+
+.animate-doodle-twinkle {
+  animation: doodleTwinkle 3.6s ease-in-out infinite;
+}
+
+.animate-float-slow {
+  animation: floatSlow 5.2s ease-in-out infinite;
+}
+
+@keyframes coinPopPulse {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.16);
+  }
+  70% {
+    transform: scale(0.97);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes coinRiseFade {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.9);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.06);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-22px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-34px) scale(0.94);
+  }
+}
+
+@keyframes confettiDrift {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) rotate(0deg) scale(0.6);
+  }
+  15% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--confetti-x, 20px), var(--confetti-y, 120px), 0) rotate(var(--confetti-r, 240deg)) scale(0.95);
+  }
+}
+
+.animate-coin-pop {
+  animation: coinPopPulse 0.48s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+.animate-coin-rise {
+  animation: coinRiseFade 1.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-confetti-drift {
+  animation: confettiDrift 1.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
