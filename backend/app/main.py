@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from app.agents.orchestrator import AgentOrchestrator
 from app.config import Settings, get_settings
 from app.core.characters import QUIZ_CORRECT_COIN_REWARD, QUIZ_WRONG_COIN_PENALTY
+from app.core.featured_topics import select_featured_topics
 from app.core.scoring import apply_quiz_signal_to_profile, now_iso
 from app.core.security import (
     SESSION_AUTH_HEADER_NAME,
@@ -234,25 +235,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_featured_topics(request: Request, response: Response) -> dict[str, Any]:
         user_id, is_new, repo = _ensure_user(request)
         prefs = repo.get_preferences(user_id)
-        excluded = {s.lower() for s in prefs.excluded_subjects}
-        items = [
-            {
-                "id": f"feat_{idx}",
-                "subject": subj,
-                "title": f"Explore key breakthroughs in {subj}",
-                "excerpt": f"Concise, fact-grounded stories revealing how {subj} shapes the world.",
-                "topicQuery": subj,
-                "gradientClass": "from-[#EDE6FA] via-[#F4EFFC] to-[#FFFDF9]",
-                "borderClass": "border-[#8875B9]/25 hover:border-[#8875B9]/55",
-                "accent": "#6D59A2",
-                "illustration": "discover",
-            }
-            for idx, subj in enumerate(AVAILABLE_SUBJECTS)
-            if subj.lower() not in excluded
-        ][:6]
+        lang, items = select_featured_topics(
+            language=prefs.language,
+            explicit_interests=prefs.explicit_interests,
+            excluded_subjects=prefs.excluded_subjects,
+            limit=6,
+        )
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         if is_new:
             _attach_session(response, request, user_id, repo)
-        return {"language": prefs.language, "items": items, "generated_at": now_iso()}
+        return {"language": lang, "items": items, "generated_at": now_iso()}
 
     # ------------------------------------------------------------------
     # Session & Authentication

@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: light only;
   --bg-cream: #FAF8F3;
   --bg-ivory: #FFFDF9;
   --ink-charcoal: #292735;
