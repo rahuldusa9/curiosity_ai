@@ -138,7 +138,7 @@ class _FakeRepo:
 
 @pytest.fixture
 def client() -> TestClient:
-    app = create_app(Settings(environment="test", session_secret="test-secret-value-123456"))
+    app = create_app(Settings(environment="test", session_secret="test-secret-value-123456", mongodb_uri=""))
     test_client = TestClient(app)
     app.state.repo = _FakeRepo()
     return test_client

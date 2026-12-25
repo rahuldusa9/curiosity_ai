@@ -226,6 +226,8 @@ class MongoManager:
     def seed_concept_catalog(self) -> None:
         """Idempotently seed the base concept taxonomy without overwriting embeddings."""
         col = self.db["concept_catalog"]
+        if col.count_documents({}, limit=len(CONCEPT_TAXONOMY)) >= len(CONCEPT_TAXONOMY):
+            return
         for node in CONCEPT_TAXONOMY:
             col.update_one(
                 {"concept_id": node.concept_id},

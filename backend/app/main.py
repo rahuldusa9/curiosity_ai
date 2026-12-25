@@ -82,6 +82,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Python + FastAPI + LangGraph + MongoDB Atlas backend for Curiosity",
         lifespan=lifespan,
     )
+    app.state.settings = cfg
+    app.state.mongo = mongo
 
     app.add_middleware(
         CORSMiddleware,
@@ -144,7 +146,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
         return cfg.is_production or proto == "https"
 
-    def _attach_session(response: Response, request: Request, user_id: str, repo: CuriosityRepository | None) -> str:
+    def _attach_session(
+        response: Response,
+        request: Request,
+        user_id: str,
+        repo: CuriosityRepository | None,
+        *,
+        is_authenticated: bool | None = None,
+    ) -> str:
         signed = sign_user_id(user_id, cfg.session_secret)
         cookie_val = build_session_cookie_header(
             signed,
@@ -153,6 +162,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         response.headers.append("Set-Cookie", cookie_val)
         response.headers[SESSION_HEADER_NAME] = signed
+        if is_authenticated is None and repo is not None:
+            user_doc = repo.get_user_public(user_id) or {}
+            is_authenticated = bool(user_doc.get("is_authenticated"))
+        response.headers[SESSION_AUTH_HEADER_NAME] = "1" if is_authenticated else "0"
         if repo is not None:
             repo.record_session(user_id, signed)
         return signed
@@ -167,6 +180,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _build_personalization_summary(user_id: str, repo: CuriosityRepository) -> PersonalizationSummary:
         prefs = repo.get_preferences(user_id)
+        # Ensure any answers not yet scored via /api/quiz/answer still receive server-side rewards
+        for entry in payload.answers:
+            repo.apply_question_reward(
+                user_id=user_id,
+                quiz_id=payload.quiz_id,
+                question_id=entry.question_id,
+                selected_index=entry.selected_index,
+            )
+
         profile = repo.get_interest_profile(user_id)
         topic_stats = profile.get("topic_stats") or {}
         explicit_lower = {s.strip().lower() for s in prefs.explicit_interests if s.strip()}
@@ -295,9 +317,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        _attach_session(response, request, user_id, repo)
+        _attach_session(response, request, user_id, repo, is_authenticated=True)
         return {
             "user_id": user_id,
+            "is_new": False,
             "is_authenticated": True,
             "email": user_doc.get("email"),
             "display_name": user_doc.get("display_name"),
@@ -313,9 +336,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="Invalid email or password.")
 
         user_id = str(user_doc["user_id"])
-        _attach_session(response, request, user_id, repo)
+        _attach_session(response, request, user_id, repo, is_authenticated=True)
         return {
             "user_id": user_id,
+            "is_new": False,
             "is_authenticated": True,
             "email": user_doc.get("email"),
             "display_name": user_doc.get("display_name"),
@@ -332,7 +356,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fresh_user_id = new_anonymous_user_id()
         repo.upsert_user(fresh_user_id)
         prefs = repo.get_preferences(fresh_user_id)
-        _attach_session(response, request, fresh_user_id, repo)
+        _attach_session(response, request, fresh_user_id, repo, is_authenticated=False)
         return {
             "user_id": fresh_user_id,
             "is_new": True,
@@ -381,30 +405,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             prefs.explicit_interests = list(
                 dict.fromkeys(" ".join(x.split())[:60] for x in payload.explicit_interests if len(x.strip()) >= 2)
             )[:25]
+        if payload.excluded_subjects is not None:
+            prefs.excluded_subjects = [x.strip()[:60] for x in payload.excluded_subjects if x.strip()][:20]
         if payload.add_interest:
             clean = " ".join(payload.add_interest.strip().split())[:60]
-            if len(clean) >= 2 and clean.lower() not in {x.lower() for x in prefs.explicit_interests}:
-                prefs.explicit_interests.append(clean)
+            if len(clean) >= 2:
+                if clean.lower() not in {x.lower() for x in prefs.explicit_interests}:
+                    prefs.explicit_interests.append(clean)
+                prefs.excluded_subjects = [
+                    x for x in prefs.excluded_subjects if x.lower() != clean.lower()
+                ]
         if payload.remove_interest:
             target = payload.remove_interest.strip().lower()
             prefs.explicit_interests = [x for x in prefs.explicit_interests if x.lower() != target]
-        if payload.excluded_subjects is not None:
-            prefs.excluded_subjects = [x.strip()[:60] for x in payload.excluded_subjects if x.strip()][:20]
         if payload.subject_weights is not None:
             prefs.subject_weights = {
-                str(k).strip()[:60]: max(0.25, min(2.0, float(v)))
+                str(k).strip()[:60]: max(0.3, min(1.8, float(v)))
                 for k, v in payload.subject_weights.items()
             }
+        if payload.subject_feedback and len(payload.subject_feedback) == 2:
+            clean_subj = " ".join(str(payload.subject_feedback[0]).strip().split())[:60]
+            direction = str(payload.subject_feedback[1]).strip().lower()
+            if clean_subj:
+                if direction == "more":
+                    prefs.subject_weights[clean_subj] = 1.35
+                    prefs.excluded_subjects = [
+                        x for x in prefs.excluded_subjects if x.lower() != clean_subj.lower()
+                    ]
+                elif direction == "less":
+                    prefs.subject_weights[clean_subj] = 0.5
+                else:
+                    prefs.subject_weights.pop(clean_subj, None)
         if payload.complexity is not None:
             prefs.complexity = payload.complexity
         if payload.preferred_length is not None:
             prefs.preferred_length = payload.preferred_length
         if payload.language is not None:
-            prefs.language = payload.language.strip().lower()[:10] or "en"
+            candidate = payload.language.strip().lower()[:2]
+            prefs.language = candidate if candidate in {"en", "es", "fr", "de", "hi", "ja"} else "en"
         if payload.personalization_enabled is not None:
             prefs.personalization_enabled = payload.personalization_enabled
         if payload.onboarding_completed is not None:
             prefs.onboarding_completed = payload.onboarding_completed
+        elif prefs.explicit_interests:
+            prefs.onboarding_completed = True
 
         repo.save_preferences(user_id, prefs)
         if is_new:
@@ -692,6 +736,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             },
         )
+        # Ensure any answers not yet scored via /api/quiz/answer still receive server-side rewards
+        for entry in payload.answers:
+            repo.apply_question_reward(
+                user_id=user_id,
+                quiz_id=payload.quiz_id,
+                question_id=entry.question_id,
+                selected_index=entry.selected_index,
+            )
+
         profile = repo.get_interest_profile(user_id)
         updated_profile = apply_quiz_signal_to_profile(profile, payload.subject, accuracy)
         repo.save_interest_profile(user_id, updated_profile)

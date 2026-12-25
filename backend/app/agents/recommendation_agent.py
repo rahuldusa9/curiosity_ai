@@ -2,11 +2,12 @@
 
 Workflow:
     load_context -> retrieve_candidates (Atlas Vector Search or catalog)
-        -> rank_diverse -> hydrate_cards -> END
+        -> rank_diverse -> hydrate_cards (parallelized with asyncio.gather) -> END
 """
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import Any
 
@@ -20,13 +21,14 @@ from app.core.wiki_client import fetch_wikipedia_facts
 from app.db.repositories import CuriosityRepository
 from app.schemas.models import DiscoverCard
 
-_CARD_SYSTEM_PROMPT = """Write a crisp, fascinating curiosity card strictly as JSON:
+_CARD_SYSTEM_PROMPT = """Write a vivid, genuinely fascinating curiosity card strictly as JSON:
 {
   "headline": string (engaging specific fact or question, NEVER just the bare topic name),
-  "body": string (2 to 3 vivid, accurate sentences, max 75 words),
+  "body": string (3 to 4 crisp, accurate sentences, 90 to 130 words explaining the surprising mechanism or story),
   "takeaway": string (1 memorable insight),
   "related_concepts": [2 or 3 closely related terms]
-}"""
+}
+Never reuse any heading from the avoid list. Write in the requested language."""
 
 
 def _build_custom_interest_concepts(
@@ -60,6 +62,15 @@ def _build_custom_interest_concepts(
     return custom_nodes
 
 
+def _build_wiki_queries(name: str) -> list[str]:
+    clean = " ".join(name.strip().split())
+    if ":" in clean:
+        base, angle = (part.strip() for part in clean.split(":", 1))
+        queries = [f"{base} {angle}".strip(), base]
+        return [q for q in dict.fromkeys(queries) if len(q) >= 2]
+    return [clean] if len(clean) >= 2 else []
+
+
 def build_recommendation_graph(
     repo: CuriosityRepository,
     groq: GroqClient,
@@ -79,104 +90,166 @@ def build_recommendation_graph(
 
     def rank_diverse(state: RecommendationAgentState) -> dict[str, Any]:
         limit = max(1, min(5, int(state.get("limit") or 5)))
-        avoid = {h.strip().lower() for h in (state.get("avoid_headings") or []) if h.strip()}
-        concepts = [
+        profile = state.get("profile") or {}
+        avoid_from_req = {h.strip().lower() for h in (state.get("avoid_headings") or []) if h.strip()}
+        recent_from_prof = {
+            h.strip().lower()
+            for h in (profile.get("recent_headings") or [])[-20:]
+            if isinstance(h, str) and h.strip()
+        }
+        avoid_all = avoid_from_req | recent_from_prof
+        all_concepts = state.get("concepts") or []
+
+        fresh_concepts = [
             c
-            for c in (state.get("concepts") or [])
-            if str(c.get("name") or "").strip().lower() not in avoid
-        ] or (state.get("concepts") or [])
+            for c in all_concepts
+            if str(c.get("name") or "").strip().lower() not in avoid_all
+        ]
+        # Fall back to avoiding only the current request list if the catalog cycle wraps around
+        if len(fresh_concepts) < limit:
+            fresh_concepts = [
+                c
+                for c in all_concepts
+                if str(c.get("name") or "").strip().lower() not in avoid_from_req
+            ] or all_concepts
+
         ranked = rank_diverse_concepts(
-            concepts,
+            fresh_concepts,
             state.get("preferences") or {},
-            state.get("profile") or {},
+            profile,
             limit,
             vector_scores=state.get("vector_scores") or {},
         )
         return {"ranked_concepts": ranked}
 
+    async def _hydrate_single_card(
+        concept: dict[str, Any],
+        *,
+        lang: str,
+        difficulty: str,
+        avoid_hint: str,
+    ) -> dict[str, Any]:
+        name = str(concept.get("name") or "Curiosity")
+        subject = str(concept.get("subject") or "General Knowledge")
+        desc = str(concept.get("description") or "")
+        palette = resolve_palette_for_subject(subject)
+
+        wiki = None
+        for q in _build_wiki_queries(name):
+            wiki = await fetch_wikipedia_facts(q, lang)
+            if wiki is not None:
+                break
+
+        headline = wiki.headline if wiki else name
+        body = " ".join(wiki.sentences[:3]) if wiki and wiki.sentences else desc
+        takeaway = wiki.sentences[3] if wiki and len(wiki.sentences) >= 4 else (
+            wiki.sentences[2] if wiki and len(wiki.sentences) >= 3 else ""
+        )
+        related = (
+            wiki.related_titles[:3]
+            if wiki and wiki.related_titles
+            else list(concept.get("related_concepts") or [])[:3]
+        )
+        model_used = "wikipedia-grounded"
+
+        if groq.configured:
+            draft, used = await groq.complete_json(
+                system_prompt=_CARD_SYSTEM_PROMPT,
+                user_prompt=(
+                    f"Concept: {name}\nSubject: {subject}\nLanguage: {lang}\n"
+                    f"Difficulty: {difficulty}\n"
+                    f"Facts: {(wiki.extract if wiki else desc)[:1800]}"
+                    f"{avoid_hint}"
+                ),
+                temperature=0.65,
+                max_tokens=550,
+            )
+            if isinstance(draft, dict) and draft.get("headline") and draft.get("body"):
+                headline = str(draft["headline"]).strip()
+                body = str(draft["body"]).strip()
+                takeaway = str(draft.get("takeaway") or takeaway).strip()
+                if isinstance(draft.get("related_concepts"), list) and draft["related_concepts"]:
+                    related = [str(r).strip() for r in draft["related_concepts"][:3] if str(r).strip()]
+                model_used = used or "groq"
+
+        blocks: list[dict[str, Any]] = [
+            {"type": "heading", "text": headline, "eyebrow": subject},
+            {"type": "paragraph", "text": body},
+        ]
+        if takeaway:
+            blocks.append({"type": "highlight", "label": "Key insight", "text": takeaway})
+
+        wc = sum(len(str(b.get("text") or "").split()) for b in blocks)
+        return DiscoverCard(
+            content_id=f"cnt_{secrets.token_hex(6)}",
+            concept_id=str(concept.get("concept_id") or f"c_{secrets.token_hex(4)}"),
+            concept=name,
+            subject=subject,
+            difficulty=difficulty if difficulty in {"beginner", "intermediate", "advanced"} else "intermediate",
+            language=lang,
+            summary_blurb=body[:180],
+            design={
+                "palette": palette,
+                "composition": "editorial",
+                "heading_scale": "medium",
+                "density": "balanced",
+                "accent_emphasis": "editorial",
+            },
+            blocks=blocks,
+            related_concepts=related,
+            word_count=wc,
+            estimated_read_seconds=max(20, round(wc / 3.4)),
+            generation_model=model_used,
+            created_at=now_iso(),
+        ).model_dump()
+
     async def hydrate_cards(state: RecommendationAgentState) -> dict[str, Any]:
         prefs = state.get("preferences") or {}
+        profile = dict(state.get("profile") or {})
         lang = str(prefs.get("language") or "en")
         difficulty = str(prefs.get("complexity") or "intermediate")
-        cards: list[dict[str, Any]] = []
+        ranked = state.get("ranked_concepts") or []
 
-        for concept in state.get("ranked_concepts") or []:
-            name = str(concept.get("name") or "Curiosity")
-            subject = str(concept.get("subject") or "General Knowledge")
-            desc = str(concept.get("description") or "")
-            palette = resolve_palette_for_subject(subject)
-            wiki = await fetch_wikipedia_facts(name.split(":")[0], lang)
+        avoid_items = list(dict.fromkeys([
+            *(state.get("avoid_headings") or []),
+            *(profile.get("recent_headings") or [])[-12:],
+        ]))[-15:]
+        avoid_hint = f"\nAvoid repeating: {'; '.join(avoid_items)}" if avoid_items else ""
 
-            headline = wiki.headline if wiki else name
-            body = (
-                " ".join(wiki.sentences[:2])
-                if wiki and wiki.sentences
-                else desc
+        cards = list(
+            await asyncio.gather(
+                *[
+                    _hydrate_single_card(
+                        concept,
+                        lang=lang,
+                        difficulty=difficulty,
+                        avoid_hint=avoid_hint,
+                    )
+                    for concept in ranked
+                ]
             )
-            takeaway = wiki.sentences[2] if wiki and len(wiki.sentences) >= 3 else ""
-            related = (
-                wiki.related_titles[:3]
-                if wiki and wiki.related_titles
-                else list(concept.get("related_concepts") or [])[:3]
-            )
-            model_used = "wikipedia-grounded"
+        )
 
-            if groq.configured:
-                draft, used = await groq.complete_json(
-                    system_prompt=_CARD_SYSTEM_PROMPT,
-                    user_prompt=(
-                        f"Concept: {name}\nSubject: {subject}\nLanguage: {lang}\n"
-                        f"Facts: {(wiki.extract if wiki else desc)[:1200]}"
-                    ),
-                    temperature=0.6,
-                    max_tokens=400,
-                )
-                if isinstance(draft, dict) and draft.get("headline") and draft.get("body"):
-                    headline = str(draft["headline"]).strip()
-                    body = str(draft["body"]).strip()
-                    takeaway = str(draft.get("takeaway") or takeaway).strip()
-                    if isinstance(draft.get("related_concepts"), list) and draft["related_concepts"]:
-                        related = [str(r).strip() for r in draft["related_concepts"][:3] if str(r).strip()]
-                    model_used = used or "groq"
-
-            blocks: list[dict[str, Any]] = [
-                {"type": "heading", "text": headline, "eyebrow": subject},
-                {"type": "paragraph", "text": body},
-            ]
-            if takeaway:
-                blocks.append({"type": "highlight", "label": "Key insight", "text": takeaway})
-
-            wc = sum(len(str(b.get("text") or "").split()) for b in blocks)
-            card = DiscoverCard(
-                content_id=f"cnt_{secrets.token_hex(6)}",
-                concept_id=str(concept.get("concept_id") or f"c_{secrets.token_hex(4)}"),
-                concept=name,
-                subject=subject,
-                difficulty=difficulty if difficulty in {"beginner", "intermediate", "advanced"} else "intermediate",
-                language=lang,
-                summary_blurb=body[:180],
-                design={
-                    "palette": palette,
-                    "composition": "editorial",
-                    "heading_scale": "medium",
-                    "density": "balanced",
-                    "accent_emphasis": "editorial",
-                },
-                blocks=blocks,
-                related_concepts=related,
-                word_count=wc,
-                estimated_read_seconds=max(15, round(wc / 3.4)),
-                generation_model=model_used,
-                created_at=now_iso(),
-            )
-            cards.append(card.model_dump())
-
-        # Persist recent headings to prevent immediate repetition on next pull.
-        profile = dict(state.get("profile") or {})
+        # Persist recent headings, recent concepts, and exposed IDs to prevent repetition.
         if cards:
             headings = list(profile.get("recent_headings") or [])
             headings.extend(str(c["concept"]) for c in cards)
             profile["recent_headings"] = headings[-80:]
+
+            recent_concepts = list(profile.get("recent_concepts") or [])
+            exposed = list(profile.get("exposed_concept_ids") or [])
+            for c in cards:
+                cid = str(c.get("concept_id") or "").strip()
+                if not cid:
+                    continue
+                if cid in recent_concepts:
+                    recent_concepts.remove(cid)
+                recent_concepts.append(cid)
+                if cid not in exposed:
+                    exposed.append(cid)
+            profile["recent_concepts"] = recent_concepts[-30:]
+            profile["exposed_concept_ids"] = exposed[-300:]
+
             repo.save_interest_profile(state["user_id"], profile)
 
         return {"cards": cards}
