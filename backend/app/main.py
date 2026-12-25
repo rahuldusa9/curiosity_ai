@@ -180,15 +180,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _build_personalization_summary(user_id: str, repo: CuriosityRepository) -> PersonalizationSummary:
         prefs = repo.get_preferences(user_id)
-        # Ensure any answers not yet scored via /api/quiz/answer still receive server-side rewards
-        for entry in payload.answers:
-            repo.apply_question_reward(
-                user_id=user_id,
-                quiz_id=payload.quiz_id,
-                question_id=entry.question_id,
-                selected_index=entry.selected_index,
-            )
-
         profile = repo.get_interest_profile(user_id)
         topic_stats = profile.get("topic_stats") or {}
         explicit_lower = {s.strip().lower() for s in prefs.explicit_interests if s.strip()}
