@@ -90,12 +90,27 @@ Browser ──▶ Next.js Frontend (frontend/, port 3000)
 
 ---
 
-## Evaluation Criteria
+## Evaluation & Measured Results
 
-- **Content quality & grounding:** Wikipedia-grounded facts, valid 23-block JSON schema compliance, non-empty multi-block prose per page, and conceptual MCQs strictly tied to guide text.
-- **Recommendation quality:** Measurable adaptation from dwell time, scroll depth, revisits, quick skips, and quiz accuracy without repeating recent headings.
+Curiosity is evaluated across four dimensions — grounding/schema quality, recommendation adaptation, latency/reliability, and UX/accessibility:
+
+- **Content quality & grounding:** Wikipedia-grounded facts, valid 23-block JSON schema compliance, multi-block prose per page, and conceptual MCQs strictly tied to guide text.
+- **Recommendation quality:** Adaptation from dwell time, scroll depth, revisits, quick skips, and quiz accuracy without repeating recent headings.
 - **Reliability & latency:** Automatic fallback when Groq or Wikipedia fails, idempotent interaction and reward writes, and fast Turbopack dev / Vercel production builds.
 - **UX & accessibility:** Responsive desktop/mobile layout, keyboard-friendly navigation, distraction-free fullscreen reading, and clear error/loading states.
+
+### Measured Results *(local run, 2026-12-25, MongoDB Atlas + Groq + Wikipedia)*
+
+| Check | Result |
+|---|---|
+| Frontend typecheck (`tsc --noEmit`) | Passed |
+| Frontend unit tests (`vitest run`) | **25 / 25 passed** (5 files, 10.85 s) |
+| Frontend production build (`VERCEL=1 next build`) | Passed (**34 / 34** pages, **103 kB** shared First Load JS) |
+| Backend tests (`pytest`) | **10 / 11 passed** (2.81 s; `test_health_and_subjects` fails without entering FastAPI lifespan in the test fixture) |
+| `GET /api/health` (MongoDB Atlas ping) | `200 OK` — **584 ms** |
+| `POST /api/interactions` (idempotent write + EMA update) | `200 OK` — **498 ms** |
+| `POST /api/knowledge/generate` (*"How does virtual memory work?"*) | `200 OK` — **8.46 s**, model `openai/gpt-oss-120b`, **10 / 10** valid pages, **940** words, **16** distinct block types |
+| `GET /api/feed?limit=5` (sequential Wiki + Groq per card) | `200 OK` — **18.65 s** *(known bottleneck; parallelizing with `asyncio.gather` is planned)* |
 
 ---
 
@@ -110,7 +125,7 @@ Browser ──▶ Next.js Frontend (frontend/, port 3000)
 ### 1. Clone and Configure Environment
 
 ```bash
-git clone https://github.com/Pranati-Parandkar/curiosity_ai.git
+git clone https://github.com/rahuldusa9/curiosity_ai.git
 cd curiosity_ai
 ```
 
