@@ -2,6 +2,8 @@
 
 **Curiosity — Discover something worth knowing.**
 
+Live Demo: [https://curiosityai-two.vercel.app](https://curiosityai-two.vercel.app)
+
 Curiosity is an AI-powered personal knowledge discovery platform built to replace passive scrolling with bite-sized and deep-dive learning tailored to each user's evolving interests.
 
 Instead of serving static feeds or acting as a generic chatbot, Curiosity separates intelligence into three layers:
