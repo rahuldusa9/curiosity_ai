@@ -93,8 +93,12 @@ class GroqClient:
                 for attempt in range(max_attempts_per_model):
                     try:
                         resp = await client.post(url, headers=headers, json=payload)
-                        if resp.status_code == 429 or resp.status_code >= 500:
-                            await asyncio.sleep(0.6 * (2**attempt))
+                        if resp.status_code == 429:
+                            # Immediately fail over to the next model instead of burning rate limit with retries
+                            logger.warning("Groq model %s rate-limited (429); trying fallback.", model)
+                            break
+                        if resp.status_code >= 500:
+                            await asyncio.sleep(0.5 * (2**attempt))
                             continue
                         if resp.status_code != 200:
                             logger.warning(

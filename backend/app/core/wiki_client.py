@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +16,13 @@ from urllib.parse import quote
 import httpx
 
 logger = logging.getLogger(__name__)
+
+_WIKI_HEADERS = {
+    "User-Agent": (
+        "CuriosityApp/2.0 (https://github.com/rahuldusa9/curiosity_ai; "
+        "curiosity-app@example.com) httpx/0.27"
+    )
+}
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "en",
@@ -86,6 +94,7 @@ async def fetch_wikipedia_facts(
     language: str = "en",
     *,
     timeout: float = 10.0,
+    full_extract: bool = False,
 ) -> WikiFactBundle | None:
     """Search Wikipedia and return a clean grounded extract and related links."""
     lang = normalize_language(language)
@@ -94,12 +103,7 @@ async def fetch_wikipedia_facts(
         return None
 
     api_url = f"https://{lang}.wikipedia.org/w/api.php"
-    headers = {
-        "User-Agent": (
-            "CuriosityApp/2.0 (https://github.com/Pranati-Parandkar/curiosity_ai; "
-            "curiosity-app@example.com) httpx/0.27"
-        )
-    }
+    headers = _WIKI_HEADERS
 
     try:
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
@@ -131,19 +135,20 @@ async def fetch_wikipedia_facts(
                 if hit.get("title")
             ]
 
-            extract_resp = await client.get(
-                api_url,
-                params={
-                    "action": "query",
-                    "prop": "extracts",
-                    "exintro": 1,
-                    "explaintext": 1,
-                    "redirects": 1,
-                    "titles": best_title,
-                    "format": "json",
-                    "utf8": 1,
-                },
-            )
+            extract_params: dict[str, Any] = {
+                "action": "query",
+                "prop": "extracts",
+                "explaintext": 1,
+                "redirects": 1,
+                "titles": best_title,
+                "format": "json",
+                "utf8": 1,
+            }
+            if full_extract:
+                extract_params["exchars"] = 3500
+            else:
+                extract_params["exintro"] = 1
+            extract_resp = await client.get(api_url, params=extract_params)
             if extract_resp.status_code != 200:
                 return None
             pages: dict[str, Any] = (
@@ -173,3 +178,90 @@ async def fetch_wikipedia_facts(
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning("Wikipedia lookup failed for %r: %s", clean_query, type(exc).__name__)
         return None
+
+
+async def discover_fresh_wiki_topics(
+    *,
+    interests: list[str] | None = None,
+    avoid_titles: set[str] | None = None,
+    language: str = "en",
+    limit: int = 5,
+    timeout: float = 10.0,
+) -> list[dict[str, str]]:
+    """Fetch fresh, unseen Wikipedia article titles tailored to interests + randomness."""
+    lang = normalize_language(language)
+    api_url = f"https://{lang}.wikipedia.org/w/api.php"
+    avoid = {t.strip().lower() for t in (avoid_titles or set()) if t and t.strip()}
+    clean_interests = [s.strip() for s in (interests or []) if len(s.strip()) >= 2]
+    results: list[dict[str, str]] = []
+    seen_lower: set[str] = set()
+
+    def _add(title: str, subject: str) -> None:
+        clean_title = title.strip()
+        if not clean_title or len(clean_title) < 3:
+            return
+        low = clean_title.lower()
+        if low in avoid or low in seen_lower:
+            return
+        # Skip list/disambiguation/index pages
+        if low.startswith(("list of ", "index of ", "outline of ", "category:", "template:")):
+            return
+        if "(disambiguation)" in low:
+            return
+        seen_lower.add(low)
+        results.append({"title": clean_title, "subject": subject})
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, headers=_WIKI_HEADERS) as client:
+            # 1. Search Wikipedia with a random offset for each explicit interest (up to 2)
+            if clean_interests:
+                picked_interests = list(clean_interests)
+                secrets.SystemRandom().shuffle(picked_interests)
+                for interest in picked_interests[:2]:
+                    offset = secrets.randbelow(40)
+                    resp = await client.get(
+                        api_url,
+                        params={
+                            "action": "query",
+                            "list": "search",
+                            "srsearch": interest,
+                            "srlimit": 12,
+                            "sroffset": offset,
+                            "format": "json",
+                            "utf8": 1,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        hits = resp.json().get("query", {}).get("search") or []
+                        secrets.SystemRandom().shuffle(hits)
+                        for hit in hits:
+                            if len(results) >= limit:
+                                break
+                            _add(str(hit.get("title") or ""), interest)
+                    if len(results) >= limit:
+                        break
+
+            # 2. Fill remaining slots with fresh random Wikipedia articles
+            if len(results) < limit:
+                need = max(8, (limit - len(results)) * 3)
+                rand_resp = await client.get(
+                    api_url,
+                    params={
+                        "action": "query",
+                        "list": "random",
+                        "rnnamespace": 0,
+                        "rnlimit": min(20, need),
+                        "format": "json",
+                        "utf8": 1,
+                    },
+                )
+                if rand_resp.status_code == 200:
+                    pages = rand_resp.json().get("query", {}).get("random") or []
+                    for page in pages:
+                        if len(results) >= limit:
+                            break
+                        _add(str(page.get("title") or ""), "General Knowledge")
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Wikipedia discovery failed: %s", type(exc).__name__)
+
+    return results[:limit]

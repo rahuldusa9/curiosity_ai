@@ -1,8 +1,8 @@
 """Agent 4: Recommendation & Discover Card Synthesis Agent (LangGraph).
 
 Workflow:
-    load_context -> retrieve_candidates (Atlas Vector Search or catalog)
-        -> rank_diverse -> hydrate_cards (parallelized with asyncio.gather) -> END
+    load_context -> retrieve_candidates (catalog + live Wikipedia discovery)
+        -> rank_diverse -> hydrate_cards (parallelized with strict length caps) -> END
 """
 
 from __future__ import annotations
@@ -17,74 +17,59 @@ from app.agents.state import RecommendationAgentState
 from app.core.groq_client import GroqClient
 from app.core.scoring import now_iso, rank_diverse_concepts
 from app.core.taxonomy import resolve_palette_for_subject
-from app.core.wiki_client import fetch_wikipedia_facts
+from app.core.wiki_client import discover_fresh_wiki_topics, fetch_wikipedia_facts
 from app.db.repositories import CuriosityRepository
 from app.schemas.models import DiscoverCard
 
 _DISCOVER_LENGTH_PROFILES: dict[str, dict[str, Any]] = {
     "concise": {
-        "words": "40 to 65",
+        "words": "35 to 55",
+        "max_words": 60,
         "sentences": "2 short, punchy sentences",
         "wiki_slice": 2,
-        "max_tokens": 320,
-        "guidance": "Get straight to the surprising fact with zero fluff.",
+        "max_tokens": 280,
+        "guidance": "Get straight to the single sharpest fact with zero filler.",
     },
     "balanced": {
-        "words": "90 to 130",
+        "words": "85 to 125",
+        "max_words": 135,
         "sentences": "3 to 4 crisp sentences",
         "wiki_slice": 3,
-        "max_tokens": 550,
+        "max_tokens": 500,
         "guidance": "Explain the core mechanism clearly with one concrete analogy or example.",
     },
     "deep": {
         "words": "155 to 220",
+        "max_words": 240,
         "sentences": "5 to 6 rich, detailed sentences",
-        "wiki_slice": 5,
-        "max_tokens": 800,
+        "wiki_slice": 6,
+        "max_tokens": 780,
         "guidance": "Include deeper mechanics, historical or scientific context, nuance, and a memorable real-world implication.",
     },
 }
-
 
 _CARD_SYSTEM_PROMPT = """Write a vivid, genuinely fascinating curiosity card strictly as JSON:
 {
   "headline": string (engaging specific fact or question, NEVER just the bare topic name),
   "body": string (match the requested word count and sentence count STRICTLY),
-  "takeaway": string (1 memorable insight),
+  "takeaway": string (1 short memorable insight),
   "related_concepts": [2 or 3 closely related terms]
 }
 Never reuse any heading from the avoid list. Write in the requested language."""
 
 
-def _build_custom_interest_concepts(
-    explicit_interests: list[str],
-    existing_concepts: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Ensure user-added custom interests directly produce varied candidate topics."""
-    existing_lower = {str(c.get("subject") or "").lower() for c in existing_concepts}
-    custom_nodes: list[dict[str, Any]] = []
-    for raw in explicit_interests:
-        clean = " ".join(str(raw).strip().split())
-        if len(clean) < 2 or clean.lower() in existing_lower:
-            continue
-        angles = (
-            ("Foundations", f"How core principles of {clean} actually work in practice."),
-            ("History", f"How {clean} evolved through turning points and discoveries."),
-            ("Modern Impact", f"Where {clean} shapes everyday decisions and culture today."),
-        )
-        for idx, (label, desc) in enumerate(angles):
-            slug = clean.lower().replace(" ", "_")
-            custom_nodes.append(
-                {
-                    "concept_id": f"custom_{slug}_{idx}",
-                    "name": f"{clean}: {label}",
-                    "subject": clean,
-                    "description": desc,
-                    "related_concepts": [clean],
-                    "difficulty": "intermediate",
-                }
-            )
-    return custom_nodes
+def _trim_to_word_budget(text: str, max_words: int) -> str:
+    clean = " ".join((text or "").split())
+    words = clean.split()
+    if len(words) <= max_words:
+        return clean
+    truncated = " ".join(words[:max_words])
+    # Prefer ending on a clean sentence boundary when possible
+    for sep in (". ", "! ", "? "):
+        idx = truncated.rfind(sep)
+        if idx >= int(len(truncated) * 0.55):
+            return truncated[: idx + 1].strip()
+    return truncated.rstrip(",;:-—– ") + "…"
 
 
 def _build_wiki_queries(name: str) -> list[str]:
@@ -107,45 +92,78 @@ def build_recommendation_graph(
         profile = repo.get_interest_profile(user_id)
         return {"preferences": prefs, "profile": profile}
 
-    def retrieve_candidates(state: RecommendationAgentState) -> dict[str, Any]:
+    async def retrieve_candidates(state: RecommendationAgentState) -> dict[str, Any]:
         concepts, vector_scores = repo.fetch_concepts(limit=30)
         prefs = state.get("preferences") or {}
-        custom = _build_custom_interest_concepts(prefs.get("explicit_interests") or [], concepts)
-        return {"concepts": [*custom, *concepts], "vector_scores": vector_scores}
+        profile = state.get("profile") or {}
+        lang = str(prefs.get("language") or "en")
+        limit = max(1, min(5, int(state.get("limit") or 5)))
+
+        avoid_titles = {
+            *(str(h).strip().lower() for h in (state.get("avoid_headings") or []) if h),
+            *(str(h).strip().lower() for h in (profile.get("recent_headings") or [])[-80:] if h),
+        }
+
+        # Filter unseen catalog items first
+        unseen_catalog = [
+            c
+            for c in concepts
+            if str(c.get("name") or "").strip().lower() not in avoid_titles
+            and str(c.get("concept_id") or "") not in set(profile.get("exposed_concept_ids") or [])
+        ]
+
+        # Always blend in live Wikipedia discovery so the feed NEVER runs out or repeats
+        # (and pull the full batch from Wikipedia once the 23-item catalog is exhausted!)
+        explicit_interests = list(prefs.get("explicit_interests") or [])
+        live_need = limit if (len(unseen_catalog) < limit or explicit_interests) else max(2, limit // 2)
+        live_topics = await discover_fresh_wiki_topics(
+            interests=explicit_interests,
+            avoid_titles=avoid_titles,
+            language=lang,
+            limit=live_need,
+        )
+        live_nodes: list[dict[str, Any]] = []
+        for item in live_topics:
+            slug = "".join(ch if ch.isalnum() else "_" for ch in item["title"].lower()).strip("_")[:60]
+            live_nodes.append(
+                {
+                    "concept_id": f"wiki_{slug}_{secrets.token_hex(2)}",
+                    "name": item["title"],
+                    "subject": item["subject"],
+                    "description": f"Discover key ideas behind {item['title']}.",
+                    "related_concepts": [],
+                    "difficulty": str(prefs.get("complexity") or "intermediate"),
+                    "is_live_wiki": True,
+                }
+            )
+
+        return {"concepts": [*live_nodes, *unseen_catalog], "vector_scores": vector_scores}
 
     def rank_diverse(state: RecommendationAgentState) -> dict[str, Any]:
         limit = max(1, min(5, int(state.get("limit") or 5)))
         profile = state.get("profile") or {}
-        avoid_from_req = {h.strip().lower() for h in (state.get("avoid_headings") or []) if h.strip()}
-        recent_from_prof = {
-            h.strip().lower()
-            for h in (profile.get("recent_headings") or [])[-20:]
-            if isinstance(h, str) and h.strip()
-        }
-        avoid_all = avoid_from_req | recent_from_prof
         all_concepts = state.get("concepts") or []
 
-        fresh_concepts = [
-            c
-            for c in all_concepts
-            if str(c.get("name") or "").strip().lower() not in avoid_all
-        ]
-        # Fall back to avoiding only the current request list if the catalog cycle wraps around
-        if len(fresh_concepts) < limit:
-            fresh_concepts = [
-                c
-                for c in all_concepts
-                if str(c.get("name") or "").strip().lower() not in avoid_from_req
-            ] or all_concepts
+        # Prioritize fresh live Wikipedia topics so users never hit the same 23-concept loop
+        live_items = [c for c in all_concepts if c.get("is_live_wiki")]
+        catalog_items = [c for c in all_concepts if not c.get("is_live_wiki")]
 
-        ranked = rank_diverse_concepts(
-            fresh_concepts,
-            state.get("preferences") or {},
-            profile,
-            limit,
-            vector_scores=state.get("vector_scores") or {},
+        if len(live_items) >= limit:
+            return {"ranked_concepts": live_items[:limit]}
+
+        remaining = limit - len(live_items)
+        ranked_catalog = (
+            rank_diverse_concepts(
+                catalog_items,
+                state.get("preferences") or {},
+                profile,
+                remaining,
+                vector_scores=state.get("vector_scores") or {},
+            )
+            if catalog_items
+            else []
         )
-        return {"ranked_concepts": ranked}
+        return {"ranked_concepts": [*live_items, *ranked_catalog][:limit]}
 
     async def _hydrate_single_card(
         concept: dict[str, Any],
@@ -157,6 +175,8 @@ def build_recommendation_graph(
     ) -> dict[str, Any]:
         length_key = preferred_length if preferred_length in _DISCOVER_LENGTH_PROFILES else "balanced"
         lp = _DISCOVER_LENGTH_PROFILES[length_key]
+        max_words = int(lp["max_words"])
+
         name = str(concept.get("name") or "Curiosity")
         subject = str(concept.get("subject") or "General Knowledge")
         desc = str(concept.get("description") or "")
@@ -164,17 +184,22 @@ def build_recommendation_graph(
 
         wiki = None
         for q in _build_wiki_queries(name):
-            wiki = await fetch_wikipedia_facts(q, lang)
+            wiki = await fetch_wikipedia_facts(
+                q,
+                lang,
+                full_extract=(length_key == "deep"),
+            )
             if wiki is not None:
                 break
 
         wiki_slice = int(lp["wiki_slice"])
         headline = wiki.headline if wiki else name
-        body = " ".join(wiki.sentences[:wiki_slice]) if wiki and wiki.sentences else desc
+        raw_body = " ".join(wiki.sentences[:wiki_slice]) if wiki and wiki.sentences else desc
+        body = _trim_to_word_budget(raw_body, max_words)
         takeaway = (
-            wiki.sentences[wiki_slice]
-            if wiki and len(wiki.sentences) > wiki_slice
-            else (wiki.sentences[-1] if wiki and len(wiki.sentences) >= 2 else "")
+            _trim_to_word_budget(wiki.sentences[wiki_slice], 28)
+            if length_key != "concise" and wiki and len(wiki.sentences) > wiki_slice
+            else ""
         )
         related = (
             wiki.related_titles[:3]
@@ -190,18 +215,23 @@ def build_recommendation_graph(
                     f"Concept: {name}\nSubject: {subject}\nLanguage: {lang}\n"
                     f"Difficulty: {difficulty}\n"
                     f"Preferred length: {length_key}\n"
-                    f"STRICT LENGTH REQUIREMENT: body MUST be {lp['sentences']} ({lp['words']} words). "
+                    f"STRICT LENGTH REQUIREMENT: body MUST be {lp['sentences']} ({lp['words']} words MAX {max_words}). "
                     f"{lp['guidance']}\n"
                     f"Facts: {(wiki.extract if wiki else desc)[:2400]}"
                     f"{avoid_hint}"
                 ),
                 temperature=0.65,
                 max_tokens=int(lp["max_tokens"]),
+                max_attempts_per_model=1,
             )
             if isinstance(draft, dict) and draft.get("headline") and draft.get("body"):
                 headline = str(draft["headline"]).strip()
-                body = str(draft["body"]).strip()
-                takeaway = str(draft.get("takeaway") or takeaway).strip()
+                body = _trim_to_word_budget(str(draft["body"]).strip(), max_words)
+                if length_key == "concise":
+                    takeaway = ""
+                else:
+                    raw_takeaway = str(draft.get("takeaway") or takeaway).strip()
+                    takeaway = _trim_to_word_budget(raw_takeaway, 32) if raw_takeaway else ""
                 if isinstance(draft.get("related_concepts"), list) and draft["related_concepts"]:
                     related = [str(r).strip() for r in draft["related_concepts"][:3] if str(r).strip()]
                 model_used = used or "groq"
@@ -226,13 +256,13 @@ def build_recommendation_graph(
                 "palette": palette,
                 "composition": "editorial",
                 "heading_scale": "medium",
-                "density": "balanced",
+                "density": "compact" if length_key == "concise" else "balanced",
                 "accent_emphasis": "editorial",
             },
             blocks=blocks,
             related_concepts=related,
             word_count=wc,
-            estimated_read_seconds=max(20, round(wc / 3.4)),
+            estimated_read_seconds=max(15, round(wc / 3.4)),
             generation_model=model_used,
             created_at=now_iso(),
         ).model_dump()
@@ -270,7 +300,7 @@ def build_recommendation_graph(
         if cards:
             headings = list(profile.get("recent_headings") or [])
             headings.extend(str(c["concept"]) for c in cards)
-            profile["recent_headings"] = headings[-80:]
+            profile["recent_headings"] = headings[-200:]
 
             recent_concepts = list(profile.get("recent_concepts") or [])
             exposed = list(profile.get("exposed_concept_ids") or [])
@@ -283,8 +313,8 @@ def build_recommendation_graph(
                 recent_concepts.append(cid)
                 if cid not in exposed:
                     exposed.append(cid)
-            profile["recent_concepts"] = recent_concepts[-30:]
-            profile["exposed_concept_ids"] = exposed[-300:]
+            profile["recent_concepts"] = recent_concepts[-100:]
+            profile["exposed_concept_ids"] = exposed[-500:]
 
             repo.save_interest_profile(state["user_id"], profile)
 
