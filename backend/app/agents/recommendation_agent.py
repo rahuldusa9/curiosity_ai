@@ -21,10 +21,35 @@ from app.core.wiki_client import fetch_wikipedia_facts
 from app.db.repositories import CuriosityRepository
 from app.schemas.models import DiscoverCard
 
+_DISCOVER_LENGTH_PROFILES: dict[str, dict[str, Any]] = {
+    "concise": {
+        "words": "40 to 65",
+        "sentences": "2 short, punchy sentences",
+        "wiki_slice": 2,
+        "max_tokens": 320,
+        "guidance": "Get straight to the surprising fact with zero fluff.",
+    },
+    "balanced": {
+        "words": "90 to 130",
+        "sentences": "3 to 4 crisp sentences",
+        "wiki_slice": 3,
+        "max_tokens": 550,
+        "guidance": "Explain the core mechanism clearly with one concrete analogy or example.",
+    },
+    "deep": {
+        "words": "155 to 220",
+        "sentences": "5 to 6 rich, detailed sentences",
+        "wiki_slice": 5,
+        "max_tokens": 800,
+        "guidance": "Include deeper mechanics, historical or scientific context, nuance, and a memorable real-world implication.",
+    },
+}
+
+
 _CARD_SYSTEM_PROMPT = """Write a vivid, genuinely fascinating curiosity card strictly as JSON:
 {
   "headline": string (engaging specific fact or question, NEVER just the bare topic name),
-  "body": string (3 to 4 crisp, accurate sentences, 90 to 130 words explaining the surprising mechanism or story),
+  "body": string (match the requested word count and sentence count STRICTLY),
   "takeaway": string (1 memorable insight),
   "related_concepts": [2 or 3 closely related terms]
 }
@@ -127,8 +152,11 @@ def build_recommendation_graph(
         *,
         lang: str,
         difficulty: str,
+        preferred_length: str,
         avoid_hint: str,
     ) -> dict[str, Any]:
+        length_key = preferred_length if preferred_length in _DISCOVER_LENGTH_PROFILES else "balanced"
+        lp = _DISCOVER_LENGTH_PROFILES[length_key]
         name = str(concept.get("name") or "Curiosity")
         subject = str(concept.get("subject") or "General Knowledge")
         desc = str(concept.get("description") or "")
@@ -140,10 +168,13 @@ def build_recommendation_graph(
             if wiki is not None:
                 break
 
+        wiki_slice = int(lp["wiki_slice"])
         headline = wiki.headline if wiki else name
-        body = " ".join(wiki.sentences[:3]) if wiki and wiki.sentences else desc
-        takeaway = wiki.sentences[3] if wiki and len(wiki.sentences) >= 4 else (
-            wiki.sentences[2] if wiki and len(wiki.sentences) >= 3 else ""
+        body = " ".join(wiki.sentences[:wiki_slice]) if wiki and wiki.sentences else desc
+        takeaway = (
+            wiki.sentences[wiki_slice]
+            if wiki and len(wiki.sentences) > wiki_slice
+            else (wiki.sentences[-1] if wiki and len(wiki.sentences) >= 2 else "")
         )
         related = (
             wiki.related_titles[:3]
@@ -158,11 +189,14 @@ def build_recommendation_graph(
                 user_prompt=(
                     f"Concept: {name}\nSubject: {subject}\nLanguage: {lang}\n"
                     f"Difficulty: {difficulty}\n"
-                    f"Facts: {(wiki.extract if wiki else desc)[:1800]}"
+                    f"Preferred length: {length_key}\n"
+                    f"STRICT LENGTH REQUIREMENT: body MUST be {lp['sentences']} ({lp['words']} words). "
+                    f"{lp['guidance']}\n"
+                    f"Facts: {(wiki.extract if wiki else desc)[:2400]}"
                     f"{avoid_hint}"
                 ),
                 temperature=0.65,
-                max_tokens=550,
+                max_tokens=int(lp["max_tokens"]),
             )
             if isinstance(draft, dict) and draft.get("headline") and draft.get("body"):
                 headline = str(draft["headline"]).strip()
@@ -208,6 +242,7 @@ def build_recommendation_graph(
         profile = dict(state.get("profile") or {})
         lang = str(prefs.get("language") or "en")
         difficulty = str(prefs.get("complexity") or "intermediate")
+        preferred_length = str(prefs.get("preferred_length") or "balanced")
         ranked = state.get("ranked_concepts") or []
 
         avoid_items = list(dict.fromkeys([
@@ -223,6 +258,7 @@ def build_recommendation_graph(
                         concept,
                         lang=lang,
                         difficulty=difficulty,
+                        preferred_length=preferred_length,
                         avoid_hint=avoid_hint,
                     )
                     for concept in ranked

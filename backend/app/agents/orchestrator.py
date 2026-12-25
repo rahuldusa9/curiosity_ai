@@ -70,6 +70,7 @@ class AgentOrchestrator:
         topic: str,
         language: str,
         difficulty: str,
+        preferred_length: str = "balanced",
     ) -> dict[str, Any]:
         return await self.knowledge_graph.ainvoke(
             {
@@ -77,8 +78,9 @@ class AgentOrchestrator:
                 "topic": topic,
                 "language": language,
                 "difficulty": difficulty,
+                "preferred_length": preferred_length,
             },
-            config=self._cfg(f"knowledge:{user_id}:{topic[:40]}"),
+            config=self._cfg(f"knowledge:{user_id}:{topic[:40]}:{preferred_length}"),
         )
 
     async def run_quiz_generation(self, payload: dict[str, Any]) -> dict[str, Any]:

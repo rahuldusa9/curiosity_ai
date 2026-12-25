@@ -587,6 +587,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             topic=payload.topic,
             language=prefs.language,
             difficulty=prefs.complexity,
+            preferred_length=prefs.preferred_length,
         )
         carousel = result.get("carousel")
         if not carousel:

@@ -248,11 +248,47 @@ def _infer_subject_fallback(topic: str, extract: str) -> str:
     return "General Knowledge"
 
 
+_KNOWLEDGE_LENGTH_PROFILES: dict[str, dict[str, Any]] = {
+    "concise": {
+        "words": "55 to 85",
+        "blocks": "2 to 3 tight, scannable",
+        "sentences": "1 to 2 crisp sentences",
+        "density": "compact",
+        "max_tokens": 4200,
+        "guidance": "Keep every slide snappy, direct, and easy to skim — cut filler and focus on the essential takeaway.",
+    },
+    "balanced": {
+        "words": "110 to 150",
+        "blocks": "3 to 4 varied",
+        "sentences": "2 to 4 clear sentences",
+        "density": "balanced",
+        "max_tokens": 6000,
+        "guidance": "Balance clarity and depth with concrete analogies, real numbers, and clear cause-and-effect.",
+    },
+    "deep": {
+        "words": "170 to 230",
+        "blocks": "4 to 6 richly detailed",
+        "sentences": "3 to 5 thorough sentences",
+        "density": "balanced",
+        "max_tokens": 7500,
+        "guidance": "Go deeply technical and nuanced: include formal mechanics, step-by-step derivations or worked examples, real-world constraints, trade-offs, and subtle edge cases on every slide.",
+    },
+}
+
+
+def _length_profile(preferred_length: str | None) -> tuple[str, dict[str, Any]]:
+    key = (preferred_length or "balanced").strip().lower()
+    if key not in _KNOWLEDGE_LENGTH_PROFILES:
+        key = "balanced"
+    return key, _KNOWLEDGE_LENGTH_PROFILES[key]
+
+
 def _build_grounded_fallback_carousel(
     *,
     topic: str,
     language: str,
     difficulty: str,
+    preferred_length: str = "balanced",
     wiki: dict[str, Any] | None,
 ) -> dict[str, Any]:
     extract = (wiki or {}).get("extract") or ""
@@ -270,15 +306,23 @@ def _build_grounded_fallback_carousel(
             f"Comparing competing perspectives reveals why {title} continues to shape its field today.",
         ]
 
+    length_key, lp = _length_profile(preferred_length)
     pages: list[dict[str, Any]] = []
     for idx in range(10):
         role = _PEDAGOGICAL_ROLES[idx]
         s_primary = sentences[idx % len(sentences)]
         s_secondary = sentences[(idx + 1) % len(sentences)]
+        s_tertiary = sentences[(idx + 2) % len(sentences)]
+        if length_key == "deep" and len(sentences) >= 3:
+            body_text = f"{s_primary} {s_secondary} {s_tertiary}"
+        elif length_key == "concise":
+            body_text = s_primary
+        else:
+            body_text = f"{s_primary} {s_secondary}" if len(sentences) >= 2 else s_primary
         if idx == 0:
             blocks = [
                 {"type": "heading", "text": (wiki or {}).get("headline") or title, "eyebrow": "Overview"},
-                {"type": "paragraph", "text": s_primary},
+                {"type": "paragraph", "text": body_text},
                 {"type": "highlight", "label": "Why it matters", "text": s_secondary},
             ]
             page_title = f"Introducing {title}"
@@ -327,7 +371,7 @@ def _build_grounded_fallback_carousel(
                     "palette": palette,
                     "composition": "comparison_board" if idx == 4 else "editorial",
                     "heading_scale": "large" if idx == 0 else "medium",
-                    "density": "balanced",
+                    "density": lp["density"],
                     "accent_emphasis": "editorial",
                 },
                 "blocks": blocks,
@@ -379,6 +423,7 @@ def build_knowledge_graph(
         topic = state["topic"]
         language = state.get("language") or "en"
         difficulty = state.get("difficulty") or "intermediate"
+        length_key, lp = _length_profile(state.get("preferred_length"))
         wiki = state.get("wiki_bundle")
         retry_hint = (
             f"\nPrevious output failed validation: {state['validation_error']}. Fix strictly."
@@ -386,15 +431,23 @@ def build_knowledge_graph(
             else ""
         )
         user_prompt = (
-            f"Topic: {topic}\nLanguage: {language}\nDifficulty: {difficulty}\n"
-            f"Verified Wikipedia context:\n{(wiki or {}).get('extract', '')[:4000]}"
+            f"Topic: {topic}\n"
+            f"Language: {language}\n"
+            f"Difficulty: {difficulty}\n"
+            f"Preferred explanation length: {length_key}\n"
+            f"STRICT LENGTH REQUIREMENT:\n"
+            f"- Target {lp['words']} words PER PAGE across all 10 pages.\n"
+            f"- Use {lp['blocks']} blocks per page.\n"
+            f"- Every paragraph block should be {lp['sentences']}.\n"
+            f"- Style: {lp['guidance']}\n"
+            f"Verified Wikipedia context:\n{(wiki or {}).get('extract', '')[:4500]}"
             f"{retry_hint}"
         )
         draft, model_used = await groq.complete_json(
             system_prompt=_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             temperature=0.45,
-            max_tokens=8000,
+            max_tokens=lp["max_tokens"],
         )
         return {"draft_payload": draft, "model_used": model_used, "attempt": attempt}
 
@@ -483,6 +536,7 @@ def build_knowledge_graph(
             topic=state["topic"],
             language=state.get("language") or "en",
             difficulty=state.get("difficulty") or "intermediate",
+            preferred_length=state.get("preferred_length") or "balanced",
             wiki=state.get("wiki_bundle"),
         )
         return {"carousel": carousel}

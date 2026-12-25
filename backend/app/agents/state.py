@@ -21,6 +21,7 @@ class KnowledgeAgentState(TypedDict, total=False):
     topic: str
     language: str
     difficulty: str
+    preferred_length: str
     wiki_bundle: dict[str, Any] | None
     draft_payload: dict[str, Any] | None
     model_used: str | None
